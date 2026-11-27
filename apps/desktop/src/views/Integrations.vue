@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
-import { bridge, errorText, type DiscoveryOverride, type InspectedClient, type PlanInput, type PlanSummary, type VerificationReport } from '../services/bridge'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { bridge, errorText, STATUS_REFRESH_INTERVAL_MS, STATUS_REFRESH_MINUTES, type DiscoveryOverride, type InspectedClient, type PlanInput, type PlanSummary, type VerificationReport } from '../services/bridge'
 import { changedFieldLabels, useUnsavedChanges } from '../composables/useUnsavedChanges'
 import IntegrationVerification from '../components/IntegrationVerification.vue'
 const emit = defineEmits<{ changed: []; navigate: [page: 'mail' | 'overview'] }>()
@@ -28,7 +28,7 @@ const configured = computed(() => !dirty.value && (applied.value
 const resultStatus = computed(() => {
   // 只读观察无需客户端信任，沿用已有的配置或入站证据状态。
   const channel = applied.value?.completion_channel ?? selected.value?.completion_channel
-  if (channel === 'local_observer') return selected.value?.live_verified ? 'live_verified' : 'configured'
+  if (channel === 'local_observer') return !configured.value ? selected.value?.status ?? 'degraded' : selected.value?.live_verified ? 'live_verified' : 'configured'
   return applied.value?.status ?? selected.value?.status ?? ''
 })
 const prepareLabel = computed(() => {
@@ -39,7 +39,9 @@ const prepareLabel = computed(() => {
 })
 const verificationHint = computed(() => {
   if (needsDetection.value || !selected.value?.instance_id) return '请重新检测并选择刚接入的工具，再使用「验证当前接入」。'
-  if (resultStatus.value === 'trust_pending') return '请在客户端审核接入信任，然后点击「验证当前接入」。'
+  if (resultStatus.value === 'trust_pending') return selected.value?.adapter_id === 'codex'
+    ? '在 Codex CLI 输入 /hooks，审核并仅信任本次新增且指向 AgentNotify 的钩子，再点「验证当前接入」。'
+    : '请在客户端审核接入信任，然后点击「验证当前接入」。'
   if (resultStatus.value === 'reload_pending') return '请在任务结束后退出并重新打开客户端，然后点击「验证当前接入」。'
   return '可点击「验证当前接入」，检查客户端的新任务事件。'
 })
@@ -48,7 +50,7 @@ const changes = computed(() => baseline.value ? changedFieldLabels({ form: form.
   'form.config_path': '客户端配置文件', directory: '检测目录',
 }) : [])
 function discard() { if (baseline.value) { const value = JSON.parse(baseline.value); form.value = value.form; configDirectory.value = value.directory }; plan.value = null }
-const { requestAction } = useUnsavedChanges({ dirty: () => dirty.value, changes: () => changes.value, busy: () => busy.value || detecting.value, discard })
+const { requestAction } = useUnsavedChanges({ dirty: () => dirty.value, changes: () => changes.value, busy: () => busy.value, discard })
 const names: Record<string, string> = { codex: 'Codex', claude_code: 'Claude Code', generic: '通用事件', workbuddy: 'WorkBuddy' }
 const statusText: Record<string, string> = { not_detected:'未发现', detected:'已发现', unsupported_version:'版本不支持', research_pending:'暂不支持', configured:'已接入', trust_pending:'等待客户端信任', reload_pending:'等待客户端重新加载', probe_passed:'探针通过', live_verified:'已有入站记录', degraded:'需要检查' }
 const selectedAdapter = computed<DiscoveryOverride['adapter_id'] | undefined>(() => {
@@ -71,24 +73,36 @@ function selectAppliedCandidate() {
   needsDetection.value = false
   localMessage.value = ''
 }
-async function load(manual = false) {
+async function load(manual = false, automatic = false) {
   if (detecting.value || busy.value) return
-  detecting.value = true; error.value = ''; message.value = ''
+  if (automatic && (dirty.value || plan.value || advanced.value || document.hidden)) return
+  detecting.value = true
+  if (!automatic) { error.value = ''; message.value = '' }
   try {
     const adapter = selectedAdapter.value
     const overrides = manual && adapter && configDirectory.value.trim()
       ? [{ adapter_id: adapter, config_dir: configDirectory.value.trim(), executable: form.value.client_executable || undefined }] : undefined
     const report = await bridge.inspectIntegrations(overrides)
+    if (automatic && (dirty.value || busy.value || plan.value)) return
     clients.value = report.clients; checkedAt.value = report.checked_at
     // 检测只更新候选；已编辑的版本或路径不被后台结果覆盖。
     if (needsDetection.value && !dirty.value) {
       selectAppliedCandidate()
     } else if (selected.value && !dirty.value) {
-      const fresh = clients.value.find(item => item.candidate_id === selected.value?.candidate_id)
-      if (fresh) choose(fresh)
+      const fresh = clients.value.find(item => selected.value?.instance_id
+        ? item.instance_id === selected.value.instance_id : item.candidate_id === selected.value?.candidate_id)
+      if (fresh && automatic) {
+        // 只同步实际状态，避免重复选择导致清除本轮验证及提示。
+        selected.value = fresh
+        if (fresh.version !== form.value.product_version || fresh.executable !== form.value.client_executable) {
+          form.value = { ...form.value, product_version: fresh.version ?? '', client_executable: fresh.executable ?? '' }
+          baseline.value = draftValue()
+        }
+        if (!fresh.configured) applied.value = null
+      } else if (fresh) choose(fresh)
     }
-    message.value = `检测完成：找到 ${clients.value.filter(item => item.executable).length} 个客户端候选。${dirty.value ? '当前手动输入已保留。' : '请选择要接入的工具。'}`
-  } catch (e) { error.value = errorText(e) }
+    if (!automatic) message.value = `检测完成：找到 ${clients.value.filter(item => item.executable).length} 个客户端候选。${dirty.value ? '当前手动输入已保留。' : '请选择要接入的工具。'}`
+  } catch (e) { if (!automatic) error.value = errorText(e) }
   finally { detecting.value = false }
 }
 async function preview() {
@@ -143,14 +157,16 @@ async function createAssistance() {
 }
 async function copyAssistance() { try { await navigator.clipboard.writeText(assistance.value) } catch { error.value = '复制失败，请手动选择提示词。' } }
 function time(value: string) { const date = new Date(/^\d+$/.test(value) ? Number(value) : value); return Number.isNaN(date.getTime()) ? '时间未记录' : date.toLocaleString('zh-CN') }
-onMounted(() => load())
+let timer: ReturnType<typeof setInterval> | undefined
+onMounted(() => { void load(); timer = setInterval(() => { void load(false, true) }, STATUS_REFRESH_INTERVAL_MS) })
+onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
 <template>
   <div>
-    <p class="page-intro">选择一个工具，核对检测结果后接入。可逐项接入多个工具；首次使用无需生成迁移协助包。</p>
+    <p class="page-intro">选择一个工具，核对检测结果后接入。每 {{ STATUS_REFRESH_MINUTES }} 分钟自动检测，配置期间暂停；兼容的 Codex 只读观察接入无需重新绑定。</p>
     <div v-if="error && !selectedAdapter" class="callout error" role="alert">{{ error }}</div>
     <div v-if="message" class="callout" role="status">{{ message }}</div>
-    <section class="panel">
+    <section class="panel" data-tour="integration-list">
       <div class="section-heading"><h2>选择要接入的工具</h2><button class="button" :disabled="busy || detecting" @click="load()">{{ detecting ? '正在检测…' : '重新检测' }}</button></div>
       <p class="muted small" role="status">{{ detecting ? '正在核对本机路径与版本，请稍候。' : checkedAt ? `上次检测：${time(checkedAt)}` : '尚未完成检测。' }}</p>
       <div class="grid">
@@ -158,6 +174,7 @@ onMounted(() => load())
           <strong>{{ names[client.adapter_id] ?? client.adapter_id }} <span class="status-chip">{{ statusText[client.status] ?? '状态待确认' }}</span></strong>
           <small>{{ client.version ? `版本 ${client.version}` : '尚未获取版本' }} · {{ client.instance_id ? '已登记接入' : '未登记接入' }}</small>
           <small>{{ client.config_path || '未发现配置路径' }}</small>
+          <small v-if="client.executable && clients.some(other => other !== client && other.adapter_id === client.adapter_id && other.config_path === client.config_path)">{{ client.executable }}</small>
         </button>
       </div>
       <p v-if="!clients.length && !detecting" class="empty">没有可用候选。可重新检测；仍未找到时到诊断页获取协助。</p>
@@ -166,6 +183,7 @@ onMounted(() => load())
       <div class="section-heading"><h2>{{ names[selected.adapter_id] ?? selected.adapter_id }} 接入</h2><span v-if="dirty" class="dirty-label">手动输入尚未应用</span></div>
       <p>{{ !selected.supported ? '此候选尚不满足自动接入条件，请查看检测说明。' : selected.configured ? '已有接入记录；仍需核对当前状态与实际收件。' : selected.supported ? '已找到受支持的客户端，可准备接入。' : '此候选尚不满足自动接入条件，请查看检测说明。' }}</p>
       <p class="small">{{ selected.completion_channel === 'local_observer' ? '完成通知使用本机只读观察接入。' : selected.completion_channel === 'hook' ? '使用客户端事件接入，可能需要确认信任。' : selected.completion_channel === 'explicit_emit' ? '通用事件需主动调用，不会自动监听客户端。' : selected.supported ? '应用接入方案后启用客户端完成事件。' : '该工具或版本暂不支持自动接入。' }}</p>
+      <p v-if="selected.adapter_id === 'codex' && selected.completion_channel === 'hook'" class="hint">首次应用后，在 Codex CLI 输入 <code>/hooks</code> 检查信任状态。只审核指向 AgentNotify 的新增钩子，再验证一次真实任务。</p>
       <p v-if="selected.adapter_id === 'workbuddy' && selected.supported && !configured" class="hint">WorkBuddy 当前支持普通会话的本轮结束通知。首次应用接入后，退出并重新打开 WorkBuddy，再验证新任务事件。</p>
       <p class="small">历史入站记录 {{ selected.event_count }} 条（含规则抑制） · SMTP 接受 {{ selected.smtp_accepted_count }} 条。{{ selected.live_verified ? '已有入站证据；不代表当前自然任务或收件已验证。' : '当前接入尚未取得有效入站证据。' }}</p>
       <IntegrationVerification
@@ -189,6 +207,7 @@ onMounted(() => load())
           <button
             :class="['button', { primary: !plan && !configured }]"
             :disabled="busy || detecting || !!plan || !form.product_version || !form.client_executable || !form.config_path"
+            data-tour="integration-prepare"
             aria-describedby="integration-prepare-hint"
             @click="preview"
           >{{ prepareLabel }}</button>
@@ -214,11 +233,11 @@ onMounted(() => load())
       <p>为当前工具配置 {{ plan.events.length }} 个受支持事件。</p>
       <p v-if="error" class="callout error" role="alert">{{ error }}</p>
       <div class="actions">
-        <button class="button primary" :disabled="busy || detecting" @click="apply">{{ operation === 'apply' ? '正在应用…' : error ? '重试应用' : '应用接入' }}</button>
+        <button class="button primary" data-tour="integration-apply" :disabled="busy || detecting" @click="apply">{{ operation === 'apply' ? '正在应用…' : error ? '重试应用' : '应用接入' }}</button>
         <button class="button" :disabled="busy || detecting" @click="plan = null; error = ''">取消方案</button>
       </div>
     </section>
-    <section v-if="applied || configured" class="panel">
+    <section v-if="applied || configured" class="panel" :data-tour="applied ? 'integration-result' : undefined">
       <div class="section-heading">
         <h2>接入结果</h2>
         <span :class="['status-chip', configured ? 'good' : 'warn']">{{ configured ? '配置已写入' : '配置尚待确认' }}</span>

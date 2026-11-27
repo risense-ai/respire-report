@@ -16,7 +16,9 @@ impl SqliteQueue {
         }
         check_deadline(deadline)?;
         // 1. 加密在写事务之前完成，失败不能先落明文或部分生命周期。
-        let encoded = self.encode(e)?;
+        let old_replay = importing && e.received_at.timestamp_millis()
+            < self.startup_cutoff_ms.load(std::sync::atomic::Ordering::SeqCst);
+        let encoded = if old_replay { None } else { Some(self.encode(e)?) };
         check_deadline(deadline)?;
         let mut metadata = e.clone();
         if let Some(n) = &mut metadata.adapter_output.notification {
@@ -55,6 +57,18 @@ impl SqliteQueue {
             });
         }
         storage(tx.execute("INSERT INTO ingress(id,instance_id,sequence,event_key,received_at,metadata,order_known) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![e.ingress_id.to_string(),instance(e).to_string(),e.per_instance_sequence,event_key,e.received_at.timestamp_millis(),metadata,order==OrderingEvidence::Ordered]))?;
+        // 启动前的离线事件只写审计和去重游标，不重放生命周期或投递策略。
+        if old_replay {
+            if e.adapter_output.notification.is_some() {
+                storage(tx.execute("INSERT INTO notifications(id,status,due_at,expires_at,body) VALUES(?1,'suppressed',?2,?2,NULL)", params![e.ingress_id.to_string(),e.received_at.timestamp_millis()]))?;
+                storage(tx.execute("INSERT INTO policy_notifications(id,kind,reason) VALUES(?1,'startup_skip','before_startup')", [e.ingress_id.to_string()]))?;
+                storage(tx.execute("INSERT INTO diagnostics(ingress_id,code) VALUES(?1,'before_startup')", [e.ingress_id.to_string()]))?;
+            }
+            write_checkpoint(&tx, e, order, checkpoint)?;
+            check_deadline(deadline)?;
+            storage(tx.commit())?;
+            return Ok(EnqueueOutcome::Queued { id: e.ingress_id });
+        }
         // 2. 生命周期事实和任务04业务观察在同一事务；Unknown不能再推断generation。
         check_deadline(deadline)?;
         self.deps.faults.check(FaultPoint::BeforeLifecycle)?;
@@ -94,7 +108,7 @@ impl SqliteQueue {
                 plan.status
             };
             let body = if (n.question.is_some() || n.answer.is_some()) && !discards_body(status) {
-                Some(encoded)
+                encoded
             } else {
                 None
             };

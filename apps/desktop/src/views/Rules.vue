@@ -49,7 +49,7 @@ onMounted(load)
     <template v-if="config">
       <div class="persistent-save" role="region" aria-label="保存通知规则"><span :class="dirty ? 'dirty-label' : 'muted'">{{ dirty ? `已修改：${changes.join('、') || '通知设置'}` : '设置已保存' }}</span><div class="actions"><button class="button" :disabled="busy || loading" @click="requestAction(load)">重新载入</button><button class="button primary" :disabled="busy || loading || !dirty" @click="save">{{ busy ? '正在保存…' : '保存通知规则' }}</button></div></div>
       <fieldset class="settings-fields" :disabled="busy || loading">
-        <section class="panel mode-panel">
+        <section class="panel mode-panel" data-tour="notification-mode">
           <div class="section-heading"><h2>通知时机</h2><span class="status-chip">{{ config.enabled ? '通知已开启' : '通知已关闭' }}</span></div>
           <div class="form-grid">
             <div class="field"><label for="presence-mode">通知模式</label><select id="presence-mode" v-model="notificationMode"><option value="off">关闭通知</option><option value="always">始终通知</option><option value="away_only">仅电脑空闲或锁屏时通知</option></select></div>

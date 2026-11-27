@@ -64,6 +64,10 @@ fn final_reply(history:&Connection,session:&str,turn:&str)->Result<bool>{
     }
     Err(AdapterError::new("observer_reply_contract_changed"))
 }
+/// 新版客户端的最终回答项可能提供毫秒级完成时间；旧版缺列时保守返回 None。
+fn final_completed_ms(history:&Connection,session:&str,turn:&str)->Option<i64>{
+    history.query_row("SELECT i.completed_at_ms FROM thread_turns t JOIN thread_items i ON i.thread_id=t.thread_id AND i.turn_id=t.turn_id AND i.item_id=t.final_agent_item_id WHERE t.thread_id=?1 AND t.turn_id=?2",params![session,turn],|r|r.get::<_,Option<i64>>(0)).optional().ok().flatten().flatten()
+}
 fn state_path(root:&Path,id:Uuid)->PathBuf { root.join(format!("codex-observer-{id}.sqlite")) }
 fn ledger(root:&Path,id:Uuid,security:&dyn DirectorySecurity,flags:OpenFlags)->Result<Connection>{
     security.verify(root).map_err(|_|err())?;
@@ -205,6 +209,10 @@ pub struct ObserverContext<'a> {
 
 /// 按所有已见主键而非秒级时间排序扫描，迟到同秒/先启动后结束均不会遗漏。
 pub fn poll(root:&Path,context:&ObserverContext<'_>,security:&dyn DirectorySecurity,presence:bool,include_answer:bool)->Result<ObservedBatch>{
+    poll_since(root,context,security,presence,include_answer,None)
+}
+/// 后台重启后将明确早于本次启动的完成轮次标为已见，保留逐轮去重。
+pub fn poll_since(root:&Path,context:&ObserverContext<'_>,security:&dyn DirectorySecurity,presence:bool,include_answer:bool,cutoff:Option<DateTime<Utc>>)->Result<ObservedBatch>{
     let home=context.home;
     let db = ledger(root, context.instance_id, security, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     check_identity(&db, context.instance_id, home)?;
@@ -225,7 +233,22 @@ pub fn poll(root:&Path,context:&ObserverContext<'_>,security:&dyn DirectorySecur
         let prior=prior_rows.get(&(turn.session.clone(),turn.turn.clone())).cloned();
         if prior.as_ref().is_some_and(|p|p.0=="seen"){continue;}
         // 启用后导入的旧 terminal 不补发；初始化时进行中的键不受此限制。同秒仍按键处理。
-        let completed=turn.completed.ok_or_else(err)?;
+        // 客户端可能持久化缺少完成时间的中断轮次。单条证据不足不阻断其他轮次，
+        // 也不提前标记已处理；后续补齐时间仍能按原启动截止与去重规则判断。
+        let Some(completed)=turn.completed else { continue; };
+        // 同秒优先使用最终回答项的毫秒时间；回答项尚未写完时继续等待，不提前丢弃。
+        let before_start=cutoff.is_some_and(|start| {
+            if completed < start.timestamp() || prior.as_ref().and_then(|p|p.1).is_some_and(|seen|seen < start.timestamp_millis()) { return true; }
+            if completed != start.timestamp() { return false; }
+            match final_completed_ms(&history,&turn.session,&turn.turn) {
+                Some(ms) => ms < start.timestamp_millis(),
+                None if turn.status=="completed" => !matches!(final_reply(&history,&turn.session,&turn.turn),Err(e) if e.code=="observer_final_reply_pending"),
+                None => true,
+            }
+        });
+        if before_start {
+            sql(db.execute("INSERT INTO turns(session,turn,state) VALUES(?1,?2,'seen') ON CONFLICT(session,turn) DO UPDATE SET state='seen'",params![turn.session,turn.turn]))?;continue;
+        }
         if prior.is_none() && completed<enabled_at {
             sql(db.execute("INSERT INTO turns(session,turn,state) VALUES(?1,?2,'seen')",params![turn.session,turn.turn]))?;continue;
         }
@@ -329,6 +352,8 @@ mod checks {
             history.execute("INSERT INTO thread_items VALUES('session',?1,?1,'agentMessage',?2)",params![turn,raw]).unwrap();
         }
         history.execute("INSERT INTO thread_turns VALUES('session','unready','completed',?1,NULL)",[now]).unwrap();
+        // Codex may persist an interrupted row without a completion time before subsequent valid turns.
+        history.execute("INSERT INTO thread_turns VALUES('session','a-missing-time','interrupted',NULL,NULL)",[]).unwrap();
         // 已启用观察通道不依赖旧的 Hook 文件或客户端程序路径。
         assert!(!context.config_path.exists() && !context.executable_path.exists());
         validate_binding(root, observing.instance_id, root, &Isolated).unwrap();
@@ -345,6 +370,12 @@ mod checks {
         let ready=poll(root,&observing,&Isolated,false,false).unwrap();assert!(!ready.incomplete);assert_eq!(ready.events.len(),1);
         acknowledge(root,context.instance_id,&Isolated,&ready.events[0]).unwrap();
         assert!(poll(root,&observing,&Isolated,false,false).unwrap().events.is_empty());
+        // Missing evidence must not advance the cursor; later reliable completion may still be observed.
+        history.execute("UPDATE thread_turns SET status='completed',completed_at=?1,final_agent_item_id='repaired' WHERE turn_id='a-missing-time'",[now]).unwrap();
+        history.execute("INSERT INTO thread_items VALUES('session','a-missing-time','repaired','agentMessage','{\"id\":\"repaired\",\"type\":\"agentMessage\",\"phase\":\"final_answer\"}')",[]).unwrap();
+        let repaired=poll(root,&observing,&Isolated,false,false).unwrap().events;
+        assert_eq!(repaired.len(),1);assert_eq!(repaired[0].turn,"a-missing-time");
+        acknowledge(root,context.instance_id,&Isolated,&repaired[0]).unwrap();
         std::fs::create_dir(root.join("new-home")).unwrap();
         assert_eq!(
             validate_binding(root, observing.instance_id, &root.join("new-home"), &Isolated).unwrap_err().code,
@@ -355,7 +386,23 @@ mod checks {
         let changed = poll(root, &observing, &Isolated, false, false).unwrap();
         assert!(changed.events.is_empty() && changed.reply_contract_changed);
         history.execute("UPDATE thread_items SET item_json=json_set(item_json,'$.phase','final_answer','$.id','future') WHERE item_id='future'", []).unwrap();
-        assert_eq!(poll(root, &observing, &Isolated, false, false).unwrap().events.len(), 1);
+        let future = poll(root, &observing, &Isolated, false, false).unwrap().events;
+        assert_eq!(future.len(), 1);
+        acknowledge(root,context.instance_id,&Isolated,&future[0]).unwrap();
+        // 即使两个完成轮次处于启动的同一秒，也按最终回答项的毫秒时间区分。
+        history.execute("ALTER TABLE thread_items ADD COLUMN completed_at_ms INTEGER", []).unwrap();
+        for (turn,ms) in [("before-start",now*1000+250),("after-start",now*1000+750)] {
+            history.execute("INSERT INTO thread_turns VALUES('session',?1,'completed',?2,?1)",params![turn,now]).unwrap();
+            let raw=serde_json::json!({"id":turn,"type":"agentMessage","phase":"final_answer"}).to_string();
+            history.execute("INSERT INTO thread_items VALUES('session',?1,?1,'agentMessage',?2,?3)",params![turn,raw,ms]).unwrap();
+        }
+        let cutoff=DateTime::from_timestamp_millis(now*1000+500).unwrap();
+        let batch=poll_since(root,&observing,&Isolated,false,false,Some(cutoff)).unwrap();
+        assert_eq!(batch.events.len(),1);
+        assert_eq!(batch.events[0].turn,"after-start");
+        let cursor=ledger(root,context.instance_id,&Isolated,OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let old_state:String=cursor.query_row("SELECT state FROM turns WHERE turn='before-start'",[],|r|r.get(0)).unwrap();
+        assert_eq!(old_state,"seen");
         history.execute("DROP TABLE thread_items", []).unwrap();
         assert_eq!(
             poll(root, &observing, &Isolated, false, false).err().unwrap().code,

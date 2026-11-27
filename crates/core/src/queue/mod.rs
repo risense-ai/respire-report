@@ -138,6 +138,7 @@ pub struct SqliteQueue {
     pub(crate) gate: AdmissionGate,
     pub(crate) import_scan: std::sync::Mutex<spool::ImportScan>,
     pub(crate) spool_admission: Option<Arc<dyn SpoolAdmission>>,
+    pub(crate) startup_cutoff_ms: std::sync::atomic::AtomicI64,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
@@ -180,6 +181,7 @@ impl SqliteQueue {
             gate,
             import_scan: std::sync::Mutex::new(spool::ImportScan::default()),
             spool_admission: None,
+            startup_cutoff_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
         };
         // 维护中的Hook只建立spool入口，不能打开/迁移正在恢复的业务数据库。
         if queue.maintenance()? { return Ok(queue); }

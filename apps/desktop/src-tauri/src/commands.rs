@@ -119,16 +119,24 @@ fn activate(paths: &PlatformPaths, revision: String) -> SaveReport {
     }
 }
 
-#[tauri::command]
-pub fn get_health() -> Result<HealthReport, String> {
+fn get_health_inner() -> Result<HealthReport, String> {
     let paths = paths()?;
     let mut daemon = DaemonStatus::Stopped;
     if paths.data.exists() {
         let _security = secure(&paths, false)?;
         if let Ok(Response::Health { report }) = ipc::call(&paths, &Request::Health) { return Ok(report); }
-        daemon = DaemonStatus::Unknown;
+        // 只有归属与发送锁检查成功才确认已停止，单次 IPC 无响应仍是未知。
+        daemon = match ServiceManager::new(paths).status() {
+            Ok(report) if !report.failed && !report.unsupported && !report.running => DaemonStatus::Stopped,
+            _ => DaemonStatus::Unknown,
+        };
     }
     Ok(HealthReport { schema_version: 1, daemon, queue_counts: QueueCounts::default(), credential_status: CredentialStatus::Unknown, integrations: Vec::new(), issues: vec![HealthIssue { code: "daemon_unreachable".into(), message: "后台状态不可确认；队列数量尚未读取。".into() }] })
+}
+
+#[tauri::command]
+pub async fn get_health() -> Result<HealthReport, String> {
+    tauri::async_runtime::spawn_blocking(get_health_inner).await.map_err(|_| "operation_worker_failed".to_owned())?
 }
 
 #[tauri::command]
@@ -253,8 +261,14 @@ pub fn save_mail(input: MailInput, expected_revision: String) -> Result<SaveRepo
     Ok(result)
 }
 
+/// 客户端检测可能等待外部程序，放在阻塞线程池，保持窗口可操作。
 #[tauri::command]
-pub fn inspect_integrations(overrides: Option<Vec<agentnotify_integration::inspect::DiscoveryOverride>>) -> Result<InspectionReport, String> {
+pub async fn inspect_integrations(overrides: Option<Vec<agentnotify_integration::inspect::DiscoveryOverride>>) -> Result<InspectionReport, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_integrations_inner(overrides))
+        .await.map_err(|_| "operation_worker_failed".to_owned())?
+}
+
+fn inspect_integrations_inner(overrides: Option<Vec<agentnotify_integration::inspect::DiscoveryOverride>>) -> Result<InspectionReport, String> {
     let paths = paths()?;
     let security = if paths.data.exists() { Some(secure(&paths, false)?) } else { None };
     let overrides=overrides.unwrap_or_default();
@@ -428,7 +442,7 @@ pub fn get_history() -> Result<Vec<HistoryRow>, String> {
 
 #[tauri::command]
 pub fn get_diagnostics() -> Result<DiagnosticsReport, String> {
-    let health = get_health()?;
+    let health = get_health_inner()?;
     let paths = paths()?;
     if !paths.data.exists() { return Ok(DiagnosticsReport { issues: health.issues, recent: Vec::new(), agent_bundle_available: true }); }
     let _security = secure(&paths, false)?;
@@ -456,7 +470,7 @@ pub fn create_agent_bundle(scenario: String, hide_local_paths: bool, output_dire
     let bundles = crate::onboarding::bundle_parent(output_directory)?;
     fs::create_dir_all(&bundles).map_err(|_| "bundle_create_failed")?;
     let destination = bundles.join(Uuid::new_v4().to_string());
-    let health = get_health()?;
+    let health = get_health_inner()?;
     let inspection = IntegrationManager::new(paths.data).inspect();
     let context = BundleContext { health: Some(&health), inspection: Some(&inspection), plan: None };
     let mut task = AgentTaskV1::read_only(scenario);
@@ -529,11 +543,32 @@ pub fn send_test(state: State<'_, AppState>, confirmation: Uuid, explicit: bool)
 }
 
 #[derive(Serialize)]
-pub struct ControlReport { code: String, running: bool, installed: bool }
+pub struct ControlReport { code: String, running: bool, installed: bool, autostart: Option<bool> }
+// 显式停止优先于托盘自动恢复；重开应用或手动启动后重新服从自启策略。
+static AUTO_RECOVERY_ALLOWED: Mutex<bool> = Mutex::new(true);
+
+/// 托盘隐藏时仍执行，和手动控制互斥。已有健康后台无需重复调用任务计划程序。
+pub(crate) fn recover_background(initial: bool) -> bool {
+    let Ok(allowed) = AUTO_RECOVERY_ALLOWED.try_lock() else { return false; };
+    if !*allowed { return false; }
+    let Ok(paths) = paths() else { return false; };
+    if !paths.data.join("installation.json").is_file() { return false; }
+    if !initial && service::daemon_running(&paths) { return true; }
+    match ServiceManager::new(paths).recover() {
+        Ok(report) if !report.failed && !report.unsupported => true,
+        Ok(report) => { eprintln!("background_recovery: {}", report.code); false },
+        Err(error) => { eprintln!("background_recovery: {}", error.0); false },
+    }
+}
+
 pub fn control_background_inner(action: String) -> Result<ControlReport, String> {
     let paths = paths()?;
+    let mut recovery = if matches!(action.as_str(), "start" | "stop" | "install" | "autostart-on" | "autostart-off") {
+        Some(AUTO_RECOVERY_ALLOWED.lock().map_err(|_| "background_control_failed")?)
+    } else { None };
+    if action == "stop" { if let Some(allowed) = recovery.as_mut() { **allowed = false; } }
     let report: ServiceReport = match action.as_str() {
-        "status" | "start" | "stop" => {let root=paths.data.to_str().ok_or("path_encoding_unsupported")?;run_cli(&["--data-dir",root,"service",&action])?},
+        "status" | "start" | "stop" | "autostart-on" | "autostart-off" => {let root=paths.data.to_str().ok_or("path_encoding_unsupported")?;run_cli(&["--data-dir",root,"service",&action])?},
         "install" => {
             let root = paths.data.to_str().ok_or("path_encoding_unsupported")?;
             run_cli(&["--data-dir", root, "service", "install"])?
@@ -541,7 +576,7 @@ pub fn control_background_inner(action: String) -> Result<ControlReport, String>
         "pause" | "resume" => {
             let _security = secure(&paths, false)?;
             match ipc::call(&paths, &Request::Pause { paused: action == "pause" }).map_err(|e| e.0.to_owned())? {
-                Response::Ok => return Ok(ControlReport { code: if action == "pause" { "paused" } else { "resumed" }.into(), running: true, installed: paths.data.join("installation.json").exists() }),
+                Response::Ok => return Ok(ControlReport { code: if action == "pause" { "paused" } else { "resumed" }.into(), running: true, installed: paths.data.join("installation.json").exists(), autostart: None }),
                 Response::Error { code } => return Err(code),
                 _ => return Err("background_control_failed".into()),
             }
@@ -549,7 +584,10 @@ pub fn control_background_inner(action: String) -> Result<ControlReport, String>
         _ => return Err("unsupported_action".into()),
     };
     if report.failed || report.unsupported { return Err(report.code); }
-    Ok(ControlReport { code: report.code, running: report.running, installed: report.installed })
+    if matches!(action.as_str(), "start" | "install" | "autostart-on") {
+        if let Some(allowed) = recovery.as_mut() { **allowed = true; }
+    }
+    Ok(ControlReport { code: report.code, running: report.running, installed: report.installed, autostart: report.autostart })
 }
 
 #[derive(Serialize)]
@@ -572,7 +610,12 @@ pub async fn preview_uninstall(mode:agentnotify_cli::uninstall::UninstallMode)->
 }
 #[tauri::command]
 pub async fn apply_uninstall(app:tauri::AppHandle,plan_id:Uuid)->Result<agentnotify_cli::uninstall::UninstallLaunch,String>{
-    let paths=paths()?;let result=tauri::async_runtime::spawn_blocking(move||agentnotify_cli::uninstall::launch(paths,plan_id)).await.map_err(|_|"operation_worker_failed".to_owned())??;
+    let paths=paths()?;let result=tauri::async_runtime::spawn_blocking(move|| {
+        let mut allowed = AUTO_RECOVERY_ALLOWED.lock().map_err(|_| "background_control_failed".to_owned())?;
+        let result = agentnotify_cli::uninstall::launch(paths,plan_id);
+        if result.is_ok() { *allowed = false; }
+        result
+    }).await.map_err(|_|"operation_worker_failed".to_owned())??;
     // 先把 helper_started 返回前端；关闭仍经统一草稿守卫，不强退有未保存设置的窗口。
     std::thread::spawn(move||{std::thread::sleep(Duration::from_secs(1));use tauri::Emitter;let _=app.emit("agentnotify-quit-requested",());});
     Ok(result)

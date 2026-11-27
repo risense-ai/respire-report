@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from 'vue'
-import { bridge, errorText, type HistoryRow } from '../services/bridge'
+import { onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { bridge, errorText, STATUS_REFRESH_INTERVAL_MS, STATUS_REFRESH_MINUTES, type HistoryRow } from '../services/bridge'
 const rows = ref<HistoryRow[]>([])
 const error = shallowRef('')
 const loading = shallowRef(false)
@@ -8,10 +8,11 @@ const expandedId = shallowRef<string | null>(null)
 const statusText: Record<string, string> = { queued:'等待投递', leased:'正在处理', sent:'SMTP 已接受', suppressed:'按规则跳过', digest_pending:'等待汇总', retry_wait:'稍后重试', auth_blocked:'认证受阻', delivery_unknown:'结果不确定', expired:'已过期', permanent_failed:'无法投递' }
 const kindText: Record<string, string> = { response_finished:'本轮处理结束', attention_required:'等待输入', execution_failed:'执行失败', interrupted:'已中断', task_completed:'任务完成', stalled:'长时间未结束' }
 const stageText: Record<string, string> = { prepared:'准备发送', connecting:'连接邮件服务器', envelope:'提交发件人与收件人', data_started:'已开始提交邮件内容', accepted:'邮件服务器已接受' }
-const reasonText: Record<string, string> = { queued:'符合接收规则，已入队', user_policy:'按通知设置跳过', quiet_receive:'接收时处于免打扰时段', presence_receive:'接收时电脑活跃或空闲状态未知', duplicate:'重复事件', aggregated:'已合并到另一条汇总通知' }
-const diagnosticText: Record<string, string> = { sequence_gap:'事件序号存在间隔', late_sequence:'事件到达顺序晚于已处理记录', order_unknown:'事件顺序无法确认' }
+const reasonText: Record<string, string> = { queued:'符合接收规则，已入队', user_policy:'按通知设置跳过', quiet_receive:'接收时处于免打扰时段', presence_receive:'接收时电脑活跃或空闲状态未知', duplicate:'重复事件', aggregated:'已合并到另一条汇总通知', before_startup:'后台启动前的旧通知，不再补发' }
+const diagnosticText: Record<string, string> = { sequence_gap:'事件序号存在间隔', late_sequence:'事件到达顺序晚于已处理记录', order_unknown:'事件顺序无法确认', before_startup:'后台启动前的旧通知，不再补发' }
 const sourceText: Record<string, string> = { codex:'Codex', claude_code:'Claude Code', workbuddy:'WorkBuddy', generic:'通用接入' }
 async function load() {
+  if (loading.value) return
   loading.value = true; error.value = ''
   try {
     rows.value = await bridge.history()
@@ -26,6 +27,9 @@ function time(value: number | string | null) {
 }
 function codedLabel(code: string | null, labels: Record<string, string>) {
   return code ? (labels[code] ?? `其他记录（${code}）`) : '未记录'
+}
+function displayStatus(row: HistoryRow) {
+  return row.diagnostics.includes('before_startup') ? '启动前已跳过' : (statusText[row.status] ?? '未知状态')
 }
 function statusClass(status: string) {
   return ['delivery_unknown','auth_blocked','permanent_failed'].includes(status) ? 'warn' : status === 'sent' ? 'good' : ''
@@ -42,12 +46,14 @@ function bodyNote(status: string) {
     ? '此状态下的问答正文按隐私规则清理；详情无法恢复正文，请在原会话或已收到的邮件中查看。'
     : '详情仅展示通知元数据，不读取暂存的问答正文，也不延长正文留存。'
 }
-onMounted(load)
+let timer: ReturnType<typeof setInterval> | undefined
+onMounted(() => { void load(); timer = setInterval(() => { if (!document.hidden) void load() }, STATUS_REFRESH_INTERVAL_MS) })
+onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>
 
 <template>
   <div>
-    <p class="page-intro">最近 40 条通知。点击“查看详情”了解项目、会话和投递情况；详情不展示问答正文。</p>
+    <p class="page-intro">最近 40 条通知，每 {{ STATUS_REFRESH_MINUTES }} 分钟自动刷新。点击“查看详情”了解项目、会话和投递情况；详情不展示问答正文。</p>
     <div v-if="error" class="callout error" role="alert">{{ error }}</div>
     <section class="panel">
       <div class="history-header"><h2>通知记录</h2><button class="button" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button></div>
@@ -63,7 +69,7 @@ onMounted(load)
                 <td>{{ codedLabel(row.source, sourceText) }}</td>
                 <td class="history-title"><strong>{{ row.project || '项目未记录' }}</strong><span>{{ row.session || '会话未记录' }}</span></td>
                 <td>{{ kindText[row.kind] ?? '未知事件' }}</td>
-                <td><span :class="['status-chip', statusClass(row.status)]">{{ statusText[row.status] ?? '未知状态' }}</span></td>
+                <td><span :class="['status-chip', statusClass(row.status)]">{{ displayStatus(row) }}</span></td>
                 <td><button class="button detail-toggle" :aria-expanded="expandedId === row.id" :aria-controls="`notice-${row.id}`" @click="expandedId = expandedId === row.id ? null : row.id">{{ expandedId === row.id ? '收起详情' : '查看详情' }}</button></td>
               </tr>
               <tr v-if="expandedId === row.id" class="detail-row">
@@ -76,7 +82,7 @@ onMounted(load)
                       <div><dt>事件</dt><dd>{{ kindText[row.kind] ?? '未知事件' }}</dd></div>
                       <div><dt>发生时间</dt><dd>{{ time(row.occurred_at) }}</dd></div>
                       <div><dt>本机接收时间</dt><dd>{{ time(row.received_at) }}</dd></div>
-                      <div><dt>当前状态</dt><dd>{{ statusText[row.status] ?? '未知状态' }}</dd></div>
+                      <div><dt>当前状态</dt><dd>{{ displayStatus(row) }}</dd></div>
                       <div><dt>投递尝试次数</dt><dd>{{ row.attempts }} 次</dd></div>
                       <div><dt>最近投递阶段</dt><dd>{{ codedLabel(row.send_stage, stageText) }}</dd></div>
                       <div><dt>接收规则记录</dt><dd>{{ codedLabel(row.policy_reason, reasonText) }}</dd></div>

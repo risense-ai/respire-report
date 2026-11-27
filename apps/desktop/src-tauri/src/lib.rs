@@ -10,6 +10,15 @@ pub fn run(instance: agentnotify_platform::gui_instance::GuiInstance) -> tauri::
         .setup(move |app| {
             desktop_shell::setup(app);
             startup::stage(startup::Stage::Interface);
+            // 原生线程不依赖WebView定时器，窗口收进托盘后仍持续检查。
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let mut initialized = false;
+                loop {
+                    initialized = commands::recover_background(!initialized);
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            });
             let handle = app.handle().clone();
             // 窗口创建后才消费请求；线程持有GUI锁，不持有后台发送者锁。
             std::thread::spawn(move || loop {

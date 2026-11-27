@@ -27,6 +27,19 @@ pub fn allowed_transition(from: QueueStatus, to: QueueStatus) -> bool {
     )
 }
 impl SqliteQueue {
+    /// 调用者必须先持有独占发送锁；保留历史和去重键，旧待发内容不会再领取。
+    pub fn begin_runtime(&self, cutoff: DateTime<Utc>) -> Result<usize, QueueError> {
+        let mut db = self.connect(Duration::from_secs(1))?;
+        let tx = storage(db.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let cutoff_ms = cutoff.timestamp_millis();
+        let pending = "SELECT n.id FROM notifications n JOIN ingress i ON i.id=n.id WHERE i.received_at<?1 AND (n.status IN('queued','digest_pending','retry_wait','auth_blocked') OR (n.status='leased' AND n.send_stage NOT IN('data_started','accepted')))";
+        storage(tx.execute(&format!("INSERT INTO diagnostics(ingress_id,code) SELECT id,'before_startup' FROM ({pending})"), [cutoff_ms]))?;
+        storage(tx.execute(&format!("UPDATE policy_notifications SET reason='before_startup' WHERE id IN ({pending})"), [cutoff_ms]))?;
+        let count = storage(tx.execute("UPDATE notifications SET status=CASE WHEN status='leased' AND send_stage='accepted' THEN 'sent' WHEN status='leased' AND send_stage='data_started' THEN 'delivery_unknown' ELSE 'expired' END,body=NULL,lease_until=NULL,lease_token=NULL WHERE id IN (SELECT id FROM ingress WHERE received_at<?1) AND status IN('queued','digest_pending','retry_wait','auth_blocked','leased')", [cutoff_ms]))?;
+        storage(tx.commit())?;
+        self.startup_cutoff_ms.store(cutoff_ms, std::sync::atomic::Ordering::SeqCst);
+        Ok(count)
+    }
     /// 原子领取到期项，最多60秒；只有已提交入站可见，不在本方法中调用SMTP。
     pub fn lease_due(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<Lease>, QueueError> {
         let _guard = self.gate.enter()?;

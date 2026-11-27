@@ -33,11 +33,17 @@ pub fn execute(i: Invocation) -> i32 {
     let result = paths.and_then(|paths| match i.command {
         Command::Desktop => { service::open_desktop(&paths)?; Ok(0) },
         Command::LaunchDaemon => service::launch(paths),
+        Command::WakeEvent(id) => {
+            let report = ServiceManager::new(paths).start_for_event(id)?;
+            Ok(if report.failed || report.unsupported { 4 } else { 0 })
+        }
         Command::Service(action) => {
             let manager = ServiceManager::new(paths);
             let report = match action.as_str() {
                 "install" => manager.install(),
                 "start" => manager.start(),
+                "autostart-on" => manager.set_autostart(true),
+                "autostart-off" => manager.set_autostart(false),
                 "stop" => manager.stop(),
                 "status" => manager.status(),
                 "uninstall" => manager.uninstall(),
@@ -286,7 +292,7 @@ fn ingest_inner(paths: PlatformPaths, instance: Option<Uuid>, hook: bool, adapte
     if hook { hook_diagnostic(&host.paths, "persisted", "ok"); }
     // wake失败不撤销已持久事件；周期daemon扫描不依赖本次唤醒成功。
     if matches!(outcome, EnqueueOutcome::Spooled { .. }) {
-        let _ = service::wake_detached(&host.paths);
+        let _ = service::wake_detached(&host.paths, id);
     }
     if hook { Ok(0) } else { Ok(success(outcome)) }
 }

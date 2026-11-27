@@ -4,6 +4,10 @@ export interface UninstallLaunch { status: 'helper_started'; report_path: string
 import { invoke } from '@tauri-apps/api/core'
 import type { ConfigV1, DeliveryOutcome, HealthReport, IntegrationStatus } from '../generated/contracts'
 
+// 界面状态刷新独立于后台任务接收、投递与故障恢复。
+export const STATUS_REFRESH_MINUTES = 5
+export const STATUS_REFRESH_INTERVAL_MS = STATUS_REFRESH_MINUTES * 60_000
+
 export interface ConfigSnapshot { config: ConfigV1; revision: string; watchdog_ready: boolean; inactivity_ready: boolean }
 export interface MailView { sender: string; recipient: string; provider: string; host: string; port: number; tls: string; username: string; has_secret: boolean }
 export interface MailSnapshot { mail: MailView; revision: string }
@@ -38,7 +42,7 @@ export type AgentScenario = 'install' | 'repair' | 'migrate_machine' | 'audit' |
 export interface AgentBundleResult { bundle_id: string; bundle_path: string; path_preview: string[]; prompt: string; expires_at: string; plan_status: string }
 export interface TestPreview { confirmation: string; sender: string; recipient: string; subject: string; note: string }
 export interface TestReport { outcome: DeliveryOutcome; smtp_accepted: boolean; recipient_confirmed: boolean }
-export interface ControlReport { code: string; running: boolean; installed: boolean }
+export interface ControlReport { code: string; running: boolean; installed: boolean; autostart: boolean | null }
 
 // 仅显式白名单命令；秘密在调用完成后由页面立即清空，不存入浏览器存储。
 export const bridge = {
@@ -69,7 +73,7 @@ export const bridge = {
   confirmQuit: () => invoke<void>('confirm_quit'),
   previewTest: () => invoke<TestPreview>('preview_test'),
   sendTest: (confirmation: string) => invoke<TestReport>('send_test', { confirmation, explicit: true }),
-  control: (action: 'status' | 'install' | 'start' | 'stop' | 'pause' | 'resume') => invoke<ControlReport>('control_background', { action }),
+  control: (action: 'status' | 'install' | 'start' | 'stop' | 'pause' | 'resume' | 'autostart-on' | 'autostart-off') => invoke<ControlReport>('control_background', { action }),
 }
 
 export function errorText(error: unknown): string {

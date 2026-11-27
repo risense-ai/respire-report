@@ -12,6 +12,7 @@ pub enum Command {
     Uninstall(bool),
     UninstallHelper(Uuid),
     LaunchDaemon,
+    WakeEvent(Uuid),
     Pause(bool),
     Doctor,
     ObserverEnable(Uuid),
@@ -93,6 +94,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, InputError> {
         ["uninstall", "--apply"] => Command::Uninstall(true),
         ["desktop"] => Command::Desktop,
         ["launch-daemon"] => Command::LaunchDaemon,
+        ["wake-event", id] => Command::WakeEvent(Uuid::parse_str(id).map_err(|_|InputError::new("invalid_identity"))?),
         ["notifications", "pause"] => Command::Pause(true),
         ["notifications", "resume"] => Command::Pause(false),
         ["doctor", "--json"] => Command::Doctor,
@@ -129,7 +131,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, InputError> {
         ["service", action]
             if matches!(
                 *action,
-                "install" | "start" | "stop" | "status" | "uninstall"
+                "install" | "start" | "stop" | "status" | "uninstall" | "autostart-on" | "autostart-off"
             ) =>
         {
             Command::Service((*action).into())
@@ -174,6 +176,7 @@ pub fn execute(invocation: Invocation) -> i32 {
             | Command::Hook { .. }
             | Command::Desktop
             | Command::LaunchDaemon
+            | Command::WakeEvent(_)
             | Command::Pause(_)
     ) {
         return crate::host_commands::execute(invocation);

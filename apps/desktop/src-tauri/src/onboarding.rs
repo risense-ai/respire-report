@@ -64,7 +64,7 @@ pub fn enrich(root:&Path,report:&mut InspectionReport,security:Option<&dyn agent
             row.supported = validation.is_ok();
             row.configured = row.supported;
             (row.status, row.reason) = match validation {
-                Ok(()) => (agentnotify_core::contracts::IntegrationStatus::Configured, "只读观察绑定已通过检查。Codex 升级后可点「重新检测」，无需重新准备接入方案。".into()),
+                Ok(()) => (agentnotify_core::contracts::IntegrationStatus::Configured, "只读观察绑定与当前数据结构已通过检查。兼容升级后自动沿用原实例，无需重新接入。".into()),
                 Err(code) => (agentnotify_core::contracts::IntegrationStatus::Degraded, code.into()),
             };
         }

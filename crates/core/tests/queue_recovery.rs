@@ -929,3 +929,45 @@ fn round1_import_scan_deadline_resumes_without_starving_legal_backlog() {
         "unfinished scanning must never expose later events as Ordered"
     );
 }
+
+
+#[test]
+fn startup_skips_backlog_but_keeps_new_spooled_event() {
+    let f = Fixture::new();
+    let queued = id(f.accept("queued-before-start"));
+    let retry = id(f.accept("retry-before-start"));
+    let blocked = id(f.accept("blocked-before-start"));
+    let digest = id(f.accept("digest-before-start"));
+    for (item,status) in [(retry,"retry_wait"),(blocked,"auth_blocked"),(digest,"digest_pending")] {
+        f.db().execute("UPDATE notifications SET status=?2 WHERE id=?1",rusqlite::params![item.to_string(),status]).unwrap();
+    }
+    let old_spool = id(f.queue.accept_offline(f.output("spool-before-start")).unwrap());
+    let cutoff = now() + Duration::seconds(2);
+    *f.clock.0.lock().unwrap() = cutoff;
+    let new_spool = id(f.queue.accept_offline(f.output("wake-event")).unwrap());
+    f.queue.begin_runtime(cutoff).unwrap();
+    f.drain();
+    for item in [queued,retry,blocked,digest] {
+        assert_eq!(f.queue.notification_status(item).unwrap(), QueueStatus::Expired);
+    }
+    assert_eq!(f.queue.notification_status(old_spool).unwrap(), QueueStatus::Suppressed);
+    assert_eq!(f.queue.notification_status(new_spool).unwrap(), QueueStatus::Queued);
+    assert_eq!(f.count("ingress"), 6);
+    assert_eq!(f.count("fixture_observed"), 5);
+    assert_eq!(f.queue.lease_due(cutoff, 10).unwrap().iter().map(|x| x.id).collect::<Vec<_>>(), vec![new_spool]);
+    assert!(matches!(f.accept("spool-before-start"), EnqueueOutcome::Duplicate { .. }));
+}
+
+#[test]
+fn startup_preserves_uncertain_or_accepted_smtp_stages() {
+    let f = Fixture::new();
+    let uncertain = id(f.accept("uncertain-before-start"));
+    let accepted = id(f.accept("accepted-before-start"));
+    let db = f.db();
+    db.execute("UPDATE notifications SET status='leased',send_stage='data_started',lease_until=?2 WHERE id=?1", rusqlite::params![uncertain.to_string(), (now()+Duration::minutes(1)).timestamp_millis()]).unwrap();
+    db.execute("UPDATE notifications SET status='leased',send_stage='accepted',lease_until=?2 WHERE id=?1", rusqlite::params![accepted.to_string(), (now()+Duration::minutes(1)).timestamp_millis()]).unwrap();
+    f.queue.begin_runtime(now()+Duration::seconds(1)).unwrap();
+    assert_eq!(f.queue.notification_status(uncertain).unwrap(), QueueStatus::DeliveryUnknown);
+    assert_eq!(f.queue.notification_status(accepted).unwrap(), QueueStatus::Sent);
+    assert!(f.queue.lease_due(now()+Duration::seconds(2), 10).unwrap().is_empty());
+}

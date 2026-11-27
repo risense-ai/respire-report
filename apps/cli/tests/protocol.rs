@@ -204,3 +204,18 @@ fn repeated_global_options_never_route_hook_errors_to_stdout() {
     assert_eq!(code, 2);
     assert!(!out.is_empty());
 }
+
+#[test]
+fn autostart_actions_are_recognized() {
+    let root = tempfile::tempdir().unwrap();
+    let absent = root.path().join("uninstalled");
+    let path = absent.to_str().unwrap();
+    for action in ["autostart-on", "autostart-off"] {
+        let (_, out, _) = run(&["--data-dir", path, "service", action], None);
+        let response: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_ne!(response["error"]["code"], "invalid_arguments");
+    }
+    let (code, out, _) = run(&["--data-dir", path, "wake-event", "00000000-0000-0000-0000-000000000001"], None);
+    assert_eq!(code, 0);
+    assert!(!out.contains("unavailable"));
+}

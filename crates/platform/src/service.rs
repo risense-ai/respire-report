@@ -19,10 +19,42 @@ pub fn register_unified_process() {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServiceReport {
     pub installed: bool,
+    /// 当前用户登录触发器的实际状态；不存在任务时为 None。
+    #[serde(default)]
+    pub autostart: Option<bool>,
     pub running: bool,
     pub unsupported: bool,
     pub failed: bool,
     pub code: String,
+}
+
+/// 自动恢复只能启动已登记且开启自启的后台；IPC超时但发送者仍在运行时不重启。
+#[cfg(any(windows, test))]
+fn should_recover(report: &ServiceReport, running: bool, sender_active: bool) -> bool {
+    report.installed && report.autostart == Some(true) && !report.failed
+        && !report.unsupported && !running && !sender_active
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_requires_confirmed_autostart_and_no_active_sender() {
+        let mut report = ServiceReport { installed: true, autostart: Some(true), running: false,
+            unsupported: false, failed: false, code: "ok".into() };
+        assert!(should_recover(&report, false, false));
+        assert!(!should_recover(&report, true, false));
+        assert!(!should_recover(&report, false, true));
+        report.autostart = Some(false);
+        assert!(!should_recover(&report, false, false));
+        report.autostart = Some(true);
+        report.failed = true;
+        assert!(!should_recover(&report, false, false));
+        report.failed = false;
+        report.installed = false;
+        assert!(!should_recover(&report, false, false));
+    }
 }
 /// 缺字段为旧三程序布局；未知布局拒绝，不能按路径猜测并绕过清单完整性。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,26 +84,39 @@ impl ServiceManager {
         Self { paths }
     }
     pub fn install(&self) -> Result<ServiceReport> {
-        self.execute("install")
+        self.execute("install", None)
     }
     pub fn start(&self) -> Result<ServiceReport> {
-        self.execute("start")
+        self.execute("start", None)
+    }
+    /// 只切换当前用户登录触发，不停止已经运行的后台。
+    pub fn set_autostart(&self, enabled: bool) -> Result<ServiceReport> {
+        self.execute(if enabled { "autostart-on" } else { "autostart-off" }, None)
     }
     pub fn stop(&self) -> Result<ServiceReport> {
-        self.execute("stop")
+        self.execute("stop", None)
     }
     pub fn status(&self) -> Result<ServiceReport> {
-        self.execute("status")
+        self.execute("status", None)
+    }
+    /// 使用已授权的登录自启策略维护后台；不安装、不修改通知设置。
+    pub fn recover(&self) -> Result<ServiceReport> {
+        self.execute("recover", None)
     }
     pub fn uninstall(&self) -> Result<ServiceReport> {
-        self.execute("uninstall")
+        self.execute("uninstall", None)
     }
-    fn execute(&self, action: &str) -> Result<ServiceReport> {
+    /// 从已认证的新事件唤醒后台，允许该事件作为本次运行的起点。
+    pub fn start_for_event(&self, id: uuid::Uuid) -> Result<ServiceReport> {
+        self.execute("start", Some(id))
+    }
+    fn execute(&self, action: &str, wake_id: Option<uuid::Uuid>) -> Result<ServiceReport> {
         #[cfg(not(windows))]
         {
-            let _ = action;
+            let _ = (action, wake_id);
             return Ok(ServiceReport {
                 installed: false,
+                autostart: None,
                 running: false,
                 unsupported: true,
                 failed: false,
@@ -81,10 +126,11 @@ impl ServiceManager {
         #[cfg(windows)]
         {
             // 1. status无安装时保持只读，不顺带初始化目录。
-            if !self.paths.data.exists() && action == "status" { return uninstalled_status(&self.paths); }
+            if !self.paths.data.exists() && matches!(action, "status" | "recover") { return uninstalled_status(&self.paths); }
             if !self.paths.data.exists() && action != "install" {
                 return Ok(ServiceReport {
                     installed: false,
+                    autostart: None,
                     running: false,
                     unsupported: false,
                     failed: false,
@@ -97,7 +143,7 @@ impl ServiceManager {
             if action == "install" && !manifest.exists() {
                 prepare_install(&self.paths)?;
             }
-            if !manifest.exists() && action == "status" { return uninstalled_status(&self.paths); }
+            if !manifest.exists() && matches!(action, "status" | "recover") { return uninstalled_status(&self.paths); }
             if !manifest.exists() {
                 return Err(PlatformError("installation_identity_missing"));
             }
@@ -110,6 +156,17 @@ impl ServiceManager {
             if prior.failed {
                 return Ok(prior);
             }
+            let action = if action == "recover" {
+                if prior.installed && prior.autostart == Some(true) {
+                    let policy = windows_task(&self.paths, &install, "recovery-settings")?;
+                    if policy.failed { return Ok(policy); }
+                }
+                if should_recover(&prior, daemon_running(&self.paths), sender_locked(&self.paths.data)?) {
+                    "start"
+                } else {
+                    "status"
+                }
+            } else { action };
             if matches!(action, "stop" | "uninstall") {
                 match ipc::call(&self.paths, &Request::Stop) {
                     Ok(Response::Ok) => {
@@ -129,7 +186,23 @@ impl ServiceManager {
                     _ => return Err(PlatformError("shutdown_rejected")),
                 }
             }
-            let mut report = windows_task(&self.paths, &install, action)?;
+            // 唤醒凭据只引用已认证、最近入站的暂存；普通启动不沿用旧凭据。
+            if action == "start" && !daemon_running(&self.paths) && !sender_locked(&self.paths.data)? {
+                match wake_id {
+                    Some(id) => write_startup_trigger(&self.paths, id)?,
+                    None => clear_startup_trigger(&self.paths)?,
+                }
+            }
+            let mut report = match windows_task(&self.paths, &install, action) {
+                Ok(report) => report,
+                Err(error) => {
+                    if action == "start" && wake_id.is_some() { clear_startup_trigger(&self.paths)?; }
+                    return Err(error);
+                }
+            };
+            if action == "start" && report.failed && wake_id.is_some() {
+                clear_startup_trigger(&self.paths)?;
+            }
             if action == "install" && !report.failed {
                 report = windows_task(&self.paths, &install, "status")?;
             }
@@ -181,7 +254,7 @@ pub fn wake(paths: &PlatformPaths) -> Result<ServiceReport> {
     ServiceManager::new(paths.clone()).start()
 }
 /// Hook不等待计划任务启动；独立当前程序执行精确start，不修改注册入口。
-pub fn wake_detached(paths: &PlatformPaths) -> Result<()> {
+pub fn wake_detached(paths: &PlatformPaths, id: uuid::Uuid) -> Result<()> {
     if !paths.data.join("installation.json").exists() {
         return Err(PlatformError("not_installed"));
     }
@@ -189,7 +262,8 @@ pub fn wake_detached(paths: &PlatformPaths) -> Result<()> {
         Command::new(std::env::current_exe().map_err(|_| PlatformError("launcher_unavailable"))?);
     cmd.arg("--data-dir")
         .arg(&paths.data)
-        .args(["service", "start"])
+        .arg("wake-event")
+        .arg(id.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -200,6 +274,52 @@ pub fn wake_detached(paths: &PlatformPaths) -> Result<()> {
     }
     cmd.spawn().map_err(|_| PlatformError("wake_failed"))?;
     Ok(())
+}
+/// 检查固定名称并拒绝链接，启动标记只在安全数据目录内使用。
+fn startup_trigger_path(paths: &PlatformPaths) -> Result<PathBuf> {
+    let path = paths.data.join("startup-trigger");
+    agentnotify_core::queue::reject_links(&path).map_err(|_| PlatformError("startup_trigger_invalid"))?;
+    Ok(path)
+}
+fn clear_startup_trigger(paths: &PlatformPaths) -> Result<()> {
+    let path = startup_trigger_path(paths)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PlatformError("startup_trigger_unavailable")),
+    }
+}
+fn validated_trigger(host: &crate::runtime::HostRuntime, id: uuid::Uuid, now: chrono::DateTime<chrono::Utc>) -> Result<chrono::DateTime<chrono::Utc>> {
+    let path = host.queue.spool_path().join(format!("{id}.spool"));
+    let envelope = host.queue.inspect_spool(&path).map_err(|_| PlatformError("startup_trigger_invalid"))?;
+    host.admission.check_source(&envelope.adapter_output)?;
+    let age = now.signed_duration_since(envelope.received_at);
+    if age < chrono::Duration::seconds(-5) || age > chrono::Duration::seconds(120) {
+        return Err(PlatformError("startup_trigger_expired"));
+    }
+    Ok(envelope.received_at)
+}
+#[cfg(windows)]
+fn write_startup_trigger(paths: &PlatformPaths, id: uuid::Uuid) -> Result<()> {
+    let host = crate::runtime::HostRuntime::open(paths.clone(), false)?;
+    validated_trigger(&host, id, chrono::Utc::now())?;
+    let path = startup_trigger_path(paths)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
+        .map_err(|_| PlatformError("startup_trigger_unavailable"))?;
+    file.write_all(id.to_string().as_bytes()).and_then(|_| file.sync_all())
+        .map_err(|_| PlatformError("startup_trigger_unavailable"))
+}
+/// 消费启动凭据；无凭据或验证失败时使用真实启动时刻，绝不放宽来源授权。
+pub fn take_startup_cutoff(host: &crate::runtime::HostRuntime, started: chrono::DateTime<chrono::Utc>) -> Result<chrono::DateTime<chrono::Utc>> {
+    let path = startup_trigger_path(&host.paths)?;
+    if !path.exists() { return Ok(started); }
+    let id = std::fs::metadata(&path).ok().filter(|meta|meta.is_file() && meta.len()==36)
+        .and_then(|_|std::fs::read(&path).ok())
+        .and_then(|bytes| std::str::from_utf8(&bytes).ok().and_then(|text| uuid::Uuid::parse_str(text).ok()));
+    let cutoff = id.and_then(|id| validated_trigger(host, id, started).ok()).unwrap_or(started);
+    // 消费失败不能启动发送器，否则下次启动可能错误地复用旧凭据。
+    clear_startup_trigger(&host.paths)?;
+    Ok(cutoff.min(started))
 }
 pub(crate) fn management_lock(root: &Path) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new()

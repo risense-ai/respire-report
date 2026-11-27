@@ -24,12 +24,16 @@ use std::{
 };
 /// 停止接收新发送后等待在途SMTP落盘；意外退出由下一次租约恢复保留uncertain。
 pub fn run(paths: PlatformPaths) -> Result<()> {
+    // 记录实际启动时刻；合法唤醒事件可将边界前移到该事件的接收时刻。
+    let started = chrono::Utc::now();
     // 1. 固定安全目录/队列/Policy实例，随后独占发送器；不按tick重新打开Queue。
     let host = Arc::new(HostRuntime::open(paths, true)?);
     let _sender = host
         .queue
         .acquire_sender()
         .map_err(|_| PlatformError("daemon_already_running_or_lock_failed"))?;
+    let cutoff = agentnotify_platform::service::take_startup_cutoff(&host, started)?;
+    host.queue.begin_runtime(cutoff).map_err(|_| PlatformError("startup_backlog_skip_failed"))?;
     let mut server = Server::bind(&host.paths)?;
     let power = PowerWatcher::register();
     host.clock.set_power_available(power.available);
@@ -147,7 +151,7 @@ pub fn run(paths: PlatformPaths) -> Result<()> {
     // 观察源扫描独立于控制管道，避免客户端数据库读取拖过 IPC 的 700ms 期限。
     let observer={let host=host.clone();let shutdown=shutdown.clone();let issues=issues.clone();std::thread::spawn(move||{
         while !shutdown.load(Ordering::SeqCst){
-            match poll_observers(&host,&shutdown){
+            match poll_observers(&host,&shutdown,cutoff){
                 Ok(())=>issues.lock().unwrap().retain(|issue|issue.code!="observer_degraded"),
                 Err(e)=>record_issue(&issues,"observer_degraded",e.0),
             }
@@ -296,7 +300,7 @@ fn record_issue(issues: &Mutex<Vec<HealthIssue>>, code: &str, message: &str) {
 }
 
 /// 宿主只编排已登记适配器与中立入队；客户端表结构完全留在适配器内。
-fn poll_observers(host: &HostRuntime, shutdown: &AtomicBool) -> Result<()> {
+fn poll_observers(host: &HostRuntime, shutdown: &AtomicBool, cutoff: chrono::DateTime<chrono::Utc>) -> Result<()> {
     use agentnotify_adapters::codex_observer::{self, ObserverContext};
     use agentnotify_integration::IntegrationManager;
 
@@ -329,8 +333,8 @@ fn poll_observers(host: &HostRuntime, shutdown: &AtomicBool) -> Result<()> {
                 content_key_available: !host.content_unavailable,
                 include_question: host.config.include_question && !presence,
             };
-            let batch = codex_observer::poll(
-                &host.paths.data, &context, security.as_ref(), presence, host.config.include_answer,
+            let batch = codex_observer::poll_since(
+                &host.paths.data, &context, security.as_ref(), presence, host.config.include_answer, Some(cutoff),
             ).map_err(|error| PlatformError(error.code))?;
             for event in batch.events {
                 if shutdown.load(Ordering::SeqCst) {

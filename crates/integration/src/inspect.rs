@@ -57,9 +57,13 @@ fn candidates(adapter:&str)->Vec<PathBuf>{
         let script=if adapter=="workbuddy" {
             "$p=@(Get-CimInstance Win32_Process -Filter \"Name='WorkBuddy.exe'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ExecutablePath); foreach($key in @('HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/*','HKLM:/Software/Microsoft/Windows/CurrentVersion/Uninstall/*','HKLM:/Software/WOW6432Node/Microsoft/Windows/CurrentVersion/Uninstall/*')) { Get-ItemProperty -Path $key -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'WorkBuddy' | ForEach-Object { if($_.InstallLocation){$p+=Join-Path $_.InstallLocation 'WorkBuddy.exe'} } }; @($p | Where-Object {$_ -and (Test-Path -LiteralPath $_ -PathType Leaf)} | Select-Object -Unique -First 16) | ConvertTo-Json -Compress"
         } else if adapter=="codex" {"$p=@(Get-CimInstance Win32_Process -Filter \"Name='codex.exe'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ExecutablePath); Get-AppxPackage '*Codex*' -ErrorAction SilentlyContinue | ForEach-Object { $r=$_.InstallLocation; foreach($s in @('app/resources/codex.exe','resources/codex.exe','codex.exe')) { $f=Join-Path $r $s; if(Test-Path -LiteralPath $f){$p+=$f} } }; @($p | Where-Object {$_} | Select-Object -Unique -First 16) | ConvertTo-Json -Compress"} else {"@(Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ExecutablePath -Unique -ErrorAction SilentlyContinue | Where-Object {$_} | Select-Object -First 16) | ConvertTo-Json -Compress"};
-        if let Some(system)=env::var_os("SystemRoot"){if let Some(raw)=capture(&PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"),&["-NoProfile","-NonInteractive","-Command",script]) {if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&raw){match value{serde_json::Value::String(s)=>paths.push(s.into()),serde_json::Value::Array(a)=>paths.extend(a.into_iter().filter_map(|v|v.as_str().map(PathBuf::from))),_=>{}}}}}
+        if let Some(system)=env::var_os("SystemRoot"){if let Some(raw)=capture(&PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"),&["-NoProfile","-NonInteractive","-Command",script]) {if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&raw){match value{serde_json::Value::String(s)=>paths.insert(0,s.into()),serde_json::Value::Array(a)=>{paths.splice(..0,a.into_iter().filter_map(|v|v.as_str().map(PathBuf::from)));},_=>{}}}}}
     }
-    paths.sort();paths.dedup();paths.truncate(16);paths
+    // 保持运行进程和安装探测结果在搜索路径之前，供同版本候选优先选择。
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths.truncate(16);
+    paths
 }
 pub fn inspect(manager:&IntegrationManager)->InspectionReport{inspect_with(manager,&[])}
 pub fn inspect_with(manager:&IntegrationManager,overrides:&[DiscoveryOverride])->InspectionReport{
@@ -79,9 +83,21 @@ pub fn inspect_with(manager:&IntegrationManager,overrides:&[DiscoveryOverride])-
                 .or_else(|| env::var_os("USERPROFILE").map(|path| PathBuf::from(path).join(default)));
             if let Some(home) = home { inputs.push((home.join(file),None,None)); }
         }
-        let discovered=if inputs.iter().any(|(_,exe,_)|exe.is_none()){candidates(adapter)}else{Vec::new()};
-        for (config,exe,id) in inputs {let choices=exe.map(|p|vec![Some(p)]).unwrap_or_else(||if discovered.is_empty(){vec![None]}else{discovered.iter().cloned().map(Some).collect()});
-            for executable in choices {let version=executable.as_deref().and_then(|p|version(p,adapter));let supported=version.as_deref().is_some_and(|v|compatibility::find(adapter,v).is_ok());
+        // Codex 更新可能移除旧 EXE。只更新检测候选，原登记 ID、路径与授权不变。
+        let discovered=if inputs.iter().any(|(_,exe,_)|exe.is_none() || (adapter == "codex" && exe.as_ref().is_some_and(|p| !p.is_file()))){candidates(adapter)}else{Vec::new()};
+        for (config,exe,id) in inputs {
+            let mut seen_versions = std::collections::HashSet::new();
+            let automatic = exe.is_none();
+            let choices=exe.map(|p| {
+                if adapter == "codex" && id.is_some() && !p.is_file() {
+                    // 首个能确认产品身份的当前候选仅用于显示，不写入既有绑定。
+                    vec![discovered.iter().find(|candidate| version(candidate, adapter).is_some()).cloned().or(Some(p))]
+                } else { vec![Some(p)] }
+            }).unwrap_or_else(||if discovered.is_empty(){vec![None]}else{discovered.iter().cloned().map(Some).collect()});
+            for executable in choices {let version=executable.as_deref().and_then(|p|version(p,adapter));
+                // 同一配置的自动候选按已确认版本合并；显式路径和不同版本各自保留。
+                if automatic && version.as_ref().is_some_and(|version| !seen_versions.insert(version.clone())) { continue; }
+                let supported=version.as_deref().is_some_and(|v|compatibility::find(adapter,v).is_ok());
                 let version_matches=id.and_then(|id|registered.iter().find(|b|b.instance_id==id)).is_none_or(|b|version.as_deref()==Some(b.product_version.as_str()));
                 let supported=supported && version_matches;
                 let configured=id.and_then(|id|registered.iter().find(|b|b.instance_id==id)).is_some_and(|b|binding_active(b).unwrap_or(false));

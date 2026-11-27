@@ -58,12 +58,30 @@ try {
         $d.Settings.Enabled=$true;$d.Settings.AllowDemandStart=$true;$d.Settings.StartWhenAvailable=$true
         $d.Settings.ExecutionTimeLimit='PT0S';$d.Settings.MultipleInstances=2
         $d.Settings.DisallowStartIfOnBatteries=$false;$d.Settings.StopIfGoingOnBatteries=$false
+        $d.Settings.RestartInterval='PT1M';$d.Settings.RestartCount=3
         $sddl='O:'+$r.sid+'D:P(A;;FA;;;'+$r.sid+')(A;;FA;;;SY)(A;;FA;;;BA)'
         $task=$folder.RegisterTaskDefinition($name,$d,2,$r.sid,$null,3,$sddl)
     }
+    # 只修改已验证归属的登录触发；保留任务以允许手动启动和事件唤醒。
+    if ($r.action -in @('autostart-on','autostart-off')) {
+        if (!$task) {throw 'not_installed'}
+        $enabled=($r.action -eq 'autostart-on')
+        $d.Triggers.Item(1).Enabled=$enabled
+        if ($enabled) {$d.Settings.Enabled=$true;$d.Settings.RestartInterval='PT1M';$d.Settings.RestartCount=3}
+        else {$d.Settings.RestartCount=0;$d.Settings.RestartInterval=''}
+        $originalSecurity=$task.GetSecurityDescriptor(7)
+        $task=$folder.RegisterTaskDefinition($name,$d,4,$r.sid,$null,3,$originalSecurity)
+        if ($task.Definition.Triggers.Item(1).Enabled -ne $enabled -or ($enabled -and !$task.Enabled)) {throw 'autostart_update_unconfirmed'}
+    }
+    # 已开启自启的旧安装沿用同一个受验证任务；只在策略缺失时更新，不循环注册。
+    if ($r.action -eq 'recovery-settings' -and $task -and $task.Enabled -and $d.Triggers.Item(1).Enabled -and ($d.Settings.RestartCount -ne 3 -or $d.Settings.RestartInterval -ne 'PT1M')) {
+        $d.Settings.RestartInterval='PT1M';$d.Settings.RestartCount=3
+        $task=$folder.RegisterTaskDefinition($name,$d,4,$r.sid,$null,3,$task.GetSecurityDescriptor(7))
+    }
     if ($r.action -eq 'start') {if (!$task){throw 'not_installed'};if($task.State -ne 4){$null=$task.Run($null)}}
     if ($r.action -eq 'uninstall' -and $task){$folder.DeleteTask($name,0);$task=$null}
-    @{installed=($null -ne $task);running=$false;unsupported=$false;failed=$false;code='ok'}|ConvertTo-Json -Compress
+    $autostart=if ($task) {[bool]($task.Enabled -and $task.Definition.Triggers.Item(1).Enabled)} else {$null}
+    @{installed=($null -ne $task);autostart=$autostart;running=$false;unsupported=$false;failed=$false;code='ok'}|ConvertTo-Json -Compress
 } catch {
     @{installed=$false;running=$false;unsupported=$false;failed=$true;code='scheduler_failed_or_ownership_conflict'}|ConvertTo-Json -Compress
 }

@@ -83,7 +83,7 @@ onUnmounted(stop)
 <template>
   <div>
     <div class="actions">
-      <button type="button" class="button" :disabled="disabled || active" @click="start">
+      <button type="button" class="button" data-tour="integration-verify" :disabled="disabled || active" @click="start">
         {{ active ? '正在验证…' : '验证当前接入' }}
       </button>
       <button v-if="active" type="button" class="button" @click="stop">结束验证</button>

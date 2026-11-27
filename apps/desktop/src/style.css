@@ -637,4 +637,3 @@ input[type=checkbox][role=switch]:before{
 .unsaved-dialog{max-width:520px;width:calc(100% - 40px);border:1px solid var(--line);border-radius:16px;padding:24px;color:var(--text);background:white;box-shadow:0 20px 80px #12132933}
 .unsaved-dialog::backdrop{background:#19203766}.unsaved-dialog p{line-height:1.7}
 .agent-choice.selected{border-color:var(--accent,#7661db);background:#f4f1ff}.agent-choice{width:100%;text-align:left;cursor:pointer;border:1px solid var(--line);border-radius:10px;padding:14px;background:white}.agent-choice strong,.agent-choice small{display:block}.agent-choice small{margin-top:6px;color:var(--muted)}
-.onboarding-steps{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0}.onboarding-steps .button{flex:1;min-width:160px}
