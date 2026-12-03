@@ -32,6 +32,10 @@ pub fn run(paths: PlatformPaths) -> Result<()> {
         .queue
         .acquire_sender()
         .map_err(|_| PlatformError("daemon_already_running_or_lock_failed"))?;
+    // 处理周期启动与主动停止恰好交错的情况；未进入队列处理，不改变启动去重边界。
+    if agentnotify_platform::service::manual_stop_active(&host.paths)? { return Ok(()); }
+    // 显式升级会启动新版本验证IPC；维护期间只读健康检查，不执行旧消息清理/观察/发送。
+    if agentnotify_platform::update::maintenance_active(&host.paths)? { return maintenance_health(&host); }
     let cutoff = agentnotify_platform::service::take_startup_cutoff(&host, started)?;
     host.queue.begin_runtime(cutoff).map_err(|_| PlatformError("startup_backlog_skip_failed"))?;
     let mut server = Server::bind(&host.paths)?;
@@ -288,6 +292,21 @@ pub fn run(paths: PlatformPaths) -> Result<()> {
     observer_result?;
     sender_result?;
     result
+}
+/// 受控升级专用：持有发送者锁但不消费队列，直到停止请求或维护结束。
+fn maintenance_health(host: &HostRuntime) -> Result<()> {
+    let mut server = Server::bind(&host.paths)?;
+    let mut stopped = false;
+    while !stopped && agentnotify_platform::update::maintenance_active(&host.paths)? {
+        let _ = server.poll(|request| match request {
+            Request::Health => Response::Health { report: crate::health::report(host, CredentialStatus::Unknown, Vec::new()) },
+            Request::Stop => { stopped = true; Response::Ok },
+            _ => Response::Error { code: "maintenance_in_progress".into() },
+        });
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.finish_response();
+    Ok(())
 }
 fn record_issue(issues: &Mutex<Vec<HealthIssue>>, code: &str, message: &str) {
     let mut list = issues.lock().unwrap();

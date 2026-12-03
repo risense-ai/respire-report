@@ -55,6 +55,22 @@ mod recovery_tests {
         report.installed = false;
         assert!(!should_recover(&report, false, false));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_stop_applies_only_to_current_login() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = PlatformPaths { data: root.path().to_owned() };
+        assert!(!manual_stop_active(&paths).unwrap());
+        // 无交互登录的构建主机没有WTS登录时间；此用例只在实际交互会话验证写读。
+        if crate::windows::logon_stamp().is_err() { return; }
+        write_manual_stop(&paths).unwrap();
+        assert!(manual_stop_active(&paths).unwrap());
+        std::fs::write(manual_stop_path(&paths).unwrap(), "0:1").unwrap();
+        assert!(!manual_stop_active(&paths).unwrap());
+        clear_manual_stop(&paths).unwrap();
+        assert!(!manual_stop_active(&paths).unwrap());
+    }
 }
 /// 缺字段为旧三程序布局；未知布局拒绝，不能按路径猜测并绕过清单完整性。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,8 +116,8 @@ impl ServiceManager {
         self.execute("status", None)
     }
     /// 使用已授权的登录自启策略维护后台；不安装、不修改通知设置。
-    pub fn recover(&self) -> Result<ServiceReport> {
-        self.execute("recover", None)
+    pub fn recover(&self, resume_after_open: bool) -> Result<ServiceReport> {
+        self.execute(if resume_after_open { "recover-resume" } else { "recover" }, None)
     }
     pub fn uninstall(&self) -> Result<ServiceReport> {
         self.execute("uninstall", None)
@@ -126,7 +142,7 @@ impl ServiceManager {
         #[cfg(windows)]
         {
             // 1. status无安装时保持只读，不顺带初始化目录。
-            if !self.paths.data.exists() && matches!(action, "status" | "recover") { return uninstalled_status(&self.paths); }
+            if !self.paths.data.exists() && matches!(action, "status" | "recover" | "recover-resume") { return uninstalled_status(&self.paths); }
             if !self.paths.data.exists() && action != "install" {
                 return Ok(ServiceReport {
                     installed: false,
@@ -143,7 +159,7 @@ impl ServiceManager {
             if action == "install" && !manifest.exists() {
                 prepare_install(&self.paths)?;
             }
-            if !manifest.exists() && matches!(action, "status" | "recover") { return uninstalled_status(&self.paths); }
+            if !manifest.exists() && matches!(action, "status" | "recover" | "recover-resume") { return uninstalled_status(&self.paths); }
             if !manifest.exists() {
                 return Err(PlatformError("installation_identity_missing"));
             }
@@ -156,18 +172,26 @@ impl ServiceManager {
             if prior.failed {
                 return Ok(prior);
             }
-            let action = if action == "recover" {
-                if prior.installed && prior.autostart == Some(true) {
+            let maintenance = crate::update::maintenance_active(&self.paths)?;
+            let action = if matches!(action, "recover" | "recover-resume") {
+                // 升级或卸载正在维护队列时，自动恢复不可抢占显式控制。
+                if !maintenance && prior.installed && prior.autostart == Some(true) {
                     let policy = windows_task(&self.paths, &install, "recovery-settings")?;
                     if policy.failed { return Ok(policy); }
+                    if action == "recover-resume" { clear_manual_stop(&self.paths)?; }
                 }
-                if should_recover(&prior, daemon_running(&self.paths), sender_locked(&self.paths.data)?) {
+                if !maintenance && !manual_stop_active(&self.paths)? && should_recover(&prior, daemon_running(&self.paths), sender_locked(&self.paths.data)?) {
                     "start"
                 } else {
                     "status"
                 }
             } else { action };
+            if action == "start" && !prior.installed { return Err(PlatformError("not_installed")); }
+            // 维护中已接收的事件保留在原暂存路径，不允许事件唤醒抢占升级健康检查。
+            if action == "start" && maintenance && wake_id.is_some() { return Ok(prior); }
             if matches!(action, "stop" | "uninstall") {
+                // 只有普通主动停止需要会话标记；升级/卸载由维护标记隔离，避免维护结束后阻止恢复。
+                if !maintenance { write_manual_stop(&self.paths)?; }
                 match ipc::call(&self.paths, &Request::Stop) {
                     Ok(Response::Ok) => {
                         let end = Instant::now() + Duration::from_secs(45);
@@ -187,19 +211,31 @@ impl ServiceManager {
                 }
             }
             // 唤醒凭据只引用已认证、最近入站的暂存；普通启动不沿用旧凭据。
+            if matches!(action, "install" | "autostart-on") || (action == "start" && wake_id.is_none()) { clear_manual_stop(&self.paths)?; }
             if action == "start" && !daemon_running(&self.paths) && !sender_locked(&self.paths.data)? {
                 match wake_id {
-                    Some(id) => write_startup_trigger(&self.paths, id)?,
+                    Some(id) => {
+                        // 只有验证了近期授权事件及其暂存记录后，才允许解除主动停止状态。
+                        write_startup_trigger(&self.paths, id)?;
+                        clear_manual_stop(&self.paths)?;
+                    },
                     None => clear_startup_trigger(&self.paths)?,
                 }
             }
-            let mut report = match windows_task(&self.paths, &install, action) {
+            // status 已在归属验证阶段读取，不再启动第二个 PowerShell 进程。
+            let mut report = if action == "status" { prior } else if action == "start" && maintenance {
+                // 签名升级的显式健康验证不经过周期任务；只启动受验证的当前 daemon。
+                if !daemon_running(&self.paths) && !sender_locked(&self.paths.data)? {
+                    daemon_command(&self.paths, &install).spawn().map_err(|_| PlatformError("daemon_launch_failed"))?;
+                }
+                prior
+            } else { match windows_task(&self.paths, &install, action) {
                 Ok(report) => report,
                 Err(error) => {
                     if action == "start" && wake_id.is_some() { clear_startup_trigger(&self.paths)?; }
                     return Err(error);
                 }
-            };
+            }};
             if action == "start" && report.failed && wake_id.is_some() {
                 clear_startup_trigger(&self.paths)?;
             }
@@ -248,6 +284,70 @@ pub fn daemon_running(paths: &PlatformPaths) -> bool {
         ipc::call(paths, &Request::Health),
         Ok(Response::Health { .. })
     )
+}
+#[cfg(windows)]
+fn manual_stop_path(paths: &PlatformPaths) -> Result<PathBuf> {
+    let path = paths.data.join("manual-stop-session");
+    agentnotify_core::queue::reject_links(&path).map_err(|_| PlatformError("manual_stop_unavailable"))?;
+    Ok(path)
+}
+/// 同一次 Windows 登录内的显式停止优先于周期恢复；不存在标记即允许正常启动。
+pub fn manual_stop_active(paths: &PlatformPaths) -> Result<bool> {
+    #[cfg(windows)] {
+        let path = manual_stop_path(paths)?;
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= 64 => {
+                let saved = std::fs::read_to_string(path).map_err(|_| PlatformError("manual_stop_unavailable"))?;
+                Ok(saved == crate::windows::logon_stamp()?)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err(PlatformError("manual_stop_unavailable")),
+        }
+    }
+    #[cfg(not(windows))] { let _ = paths; Ok(false) }
+}
+#[cfg(windows)]
+fn write_manual_stop(paths: &PlatformPaths) -> Result<()> {
+    let target = manual_stop_path(paths)?;
+    let stamp = crate::windows::logon_stamp()?;
+    let mut file = tempfile::NamedTempFile::new_in(&paths.data).map_err(|_| PlatformError("manual_stop_unavailable"))?;
+    file.write_all(stamp.as_bytes()).map_err(|_| PlatformError("manual_stop_unavailable"))?;
+    file.persist(target).map_err(|_| PlatformError("manual_stop_unavailable"))?;
+    Ok(())
+}
+#[cfg(windows)]
+fn clear_manual_stop(paths: &PlatformPaths) -> Result<()> {
+    match std::fs::remove_file(manual_stop_path(paths)?) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PlatformError("manual_stop_unavailable")),
+    }
+}
+/// 记录最后一次异常退出的静态错误码；仅当前用户安全目录，原子替换，绝不记录正文或配置。
+pub fn record_daemon_failure(paths: &PlatformPaths, code: &'static str) {
+    let _ = (|| -> Result<()> {
+        let security = paths.secure(false)?;
+        let target = paths.data.join("daemon-failure.json");
+        agentnotify_core::queue::reject_links(&target).map_err(|_| PlatformError("unsafe_diagnostic"))?;
+        let value = serde_json::json!({"at": chrono::Utc::now().to_rfc3339(), "code": code});
+        let mut file = tempfile::NamedTempFile::new_in(&paths.data).map_err(|_| PlatformError("diagnostic_unavailable"))?;
+        file.write_all(&serde_json::to_vec(&value).map_err(|_| PlatformError("diagnostic_unavailable"))?).map_err(|_| PlatformError("diagnostic_unavailable"))?;
+        security.verify(&paths.data).map_err(|_| PlatformError("unsafe_diagnostic"))?;
+        file.persist(target).map_err(|_| PlatformError("diagnostic_unavailable"))?;
+        Ok(())
+    })();
+}
+/// 最近一次异常退出的时间与错误码；异常文件不影响后台或诊断页读取。
+pub fn last_daemon_failure(paths: &PlatformPaths) -> Option<(String, String)> {
+    let _security = paths.secure(false).ok()?;
+    let target = paths.data.join("daemon-failure.json");
+    agentnotify_core::queue::reject_links(&target).ok()?;
+    if std::fs::metadata(&target).ok()?.len() > 1024 { return None; }
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(target).ok()?).ok()?;
+    let at = value.get("at")?.as_str()?;
+    let code = value.get("code")?.as_str()?;
+    if chrono::DateTime::parse_from_rfc3339(at).is_err() || code.is_empty() || code.len() > 100 || !code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') { return None; }
+    Some((at.to_owned(), code.to_owned()))
 }
 /// wake不会创建安装任务；仅启动已存在且归属匹配的入口。
 pub fn wake(paths: &PlatformPaths) -> Result<ServiceReport> {
@@ -430,8 +530,18 @@ pub(crate) fn read_installation(paths: &PlatformPaths) -> Result<Installation> {
 }
 /// 稳定Launcher等待独立daemon结束，使调度器生命周期不脱离真正后台。
 pub fn launch(paths: PlatformPaths) -> Result<i32> {
+    let result = launch_inner(&paths);
+    if let Err(error) = &result { record_daemon_failure(&paths, error.0); }
+    result
+}
+fn launch_inner(paths: &PlatformPaths) -> Result<i32> {
     let _security = paths.secure(false)?;
-    let i = read_installation(&paths)?;
+    let i = read_installation(paths)?;
+    if manual_stop_active(paths)? || crate::update::maintenance_active(paths)? { return Ok(0); }
+    Ok(daemon_command(paths, &i).status().map_err(|_| PlatformError("daemon_launch_failed"))?.code().unwrap_or(4))
+}
+/// 仅由通过安装清单校验的启动器或受控维护健康检查调用。
+fn daemon_command(paths: &PlatformPaths, i: &Installation) -> Command {
     let mut cmd = Command::new(&i.daemon);
     cmd.arg("--data-dir").arg(&paths.data);
     if i.runtime_layout == RuntimeLayout::Unified { cmd.arg("daemon"); }
@@ -444,11 +554,7 @@ pub fn launch(paths: PlatformPaths) -> Result<i32> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    Ok(cmd
-        .status()
-        .map_err(|_| PlatformError("daemon_launch_failed"))?
-        .code()
-        .unwrap_or(4))
+    cmd
 }
 #[cfg(windows)]
 fn windows_task(paths: &PlatformPaths, i: &Installation, action: &str) -> Result<ServiceReport> {

@@ -122,16 +122,22 @@ fn activate(paths: &PlatformPaths, revision: String) -> SaveReport {
 fn get_health_inner() -> Result<HealthReport, String> {
     let paths = paths()?;
     let mut daemon = DaemonStatus::Stopped;
+    let mut issues = vec![HealthIssue { code: "daemon_unreachable".into(), message: "后台状态不可确认；队列数量尚未读取。".into() }];
     if paths.data.exists() {
         let _security = secure(&paths, false)?;
         if let Ok(Response::Health { report }) = ipc::call(&paths, &Request::Health) { return Ok(report); }
         // 只有归属与发送锁检查成功才确认已停止，单次 IPC 无响应仍是未知。
         daemon = match ServiceManager::new(paths).status() {
-            Ok(report) if !report.failed && !report.unsupported && !report.running => DaemonStatus::Stopped,
+            Ok(report) if !report.failed && !report.unsupported && !report.running => {
+                if report.code.starts_with("scheduler_last_result_") {
+                    issues.push(HealthIssue { code: report.code, message: "Windows 计划任务最近一次返回结果；尚未确认后台运行。".into() });
+                }
+                DaemonStatus::Stopped
+            },
             _ => DaemonStatus::Unknown,
         };
     }
-    Ok(HealthReport { schema_version: 1, daemon, queue_counts: QueueCounts::default(), credential_status: CredentialStatus::Unknown, integrations: Vec::new(), issues: vec![HealthIssue { code: "daemon_unreachable".into(), message: "后台状态不可确认；队列数量尚未读取。".into() }] })
+    Ok(HealthReport { schema_version: 1, daemon, queue_counts: QueueCounts::default(), credential_status: CredentialStatus::Unknown, integrations: Vec::new(), issues })
 }
 
 #[tauri::command]
@@ -442,10 +448,13 @@ pub fn get_history() -> Result<Vec<HistoryRow>, String> {
 
 #[tauri::command]
 pub fn get_diagnostics() -> Result<DiagnosticsReport, String> {
-    let health = get_health_inner()?;
+    let mut health = get_health_inner()?;
     let paths = paths()?;
     if !paths.data.exists() { return Ok(DiagnosticsReport { issues: health.issues, recent: Vec::new(), agent_bundle_available: true }); }
     let _security = secure(&paths, false)?;
+    if let Some((at, code)) = service::last_daemon_failure(&paths) {
+        health.issues.push(HealthIssue { code, message: format!("最近一次后台异常退出（{}）。这是历史诊断，不代表当前仍有故障。", at) });
+    }
     let db_path = paths.data.join("queue.sqlite");
     let mut recent = Vec::new();
     if db_path.is_file() {
@@ -548,16 +557,16 @@ pub struct ControlReport { code: String, running: bool, installed: bool, autosta
 static AUTO_RECOVERY_ALLOWED: Mutex<bool> = Mutex::new(true);
 
 /// 托盘隐藏时仍执行，和手动控制互斥。已有健康后台无需重复调用任务计划程序。
-pub(crate) fn recover_background(initial: bool) -> bool {
-    let Ok(allowed) = AUTO_RECOVERY_ALLOWED.try_lock() else { return false; };
-    if !*allowed { return false; }
-    let Ok(paths) = paths() else { return false; };
-    if !paths.data.join("installation.json").is_file() { return false; }
-    if !initial && service::daemon_running(&paths) { return true; }
-    match ServiceManager::new(paths).recover() {
-        Ok(report) if !report.failed && !report.unsupported => true,
-        Ok(report) => { eprintln!("background_recovery: {}", report.code); false },
-        Err(error) => { eprintln!("background_recovery: {}", error.0); false },
+pub(crate) fn recover_background(initial: bool) -> Option<bool> {
+    let Ok(allowed) = AUTO_RECOVERY_ALLOWED.try_lock() else { return None; };
+    if !*allowed { return Some(false); }
+    let Ok(paths) = paths() else { return None; };
+    if !paths.data.join("installation.json").is_file() { return Some(false); }
+    if !initial && service::daemon_running(&paths) { return Some(true); }
+    match ServiceManager::new(paths).recover(initial) {
+        Ok(report) if !report.failed && !report.unsupported => Some(report.running),
+        Ok(report) => { eprintln!("background_recovery: {}", report.code); None },
+        Err(error) => { eprintln!("background_recovery: {}", error.0); None },
     }
 }
 
@@ -568,7 +577,8 @@ pub fn control_background_inner(action: String) -> Result<ControlReport, String>
     } else { None };
     if action == "stop" { if let Some(allowed) = recovery.as_mut() { **allowed = false; } }
     let report: ServiceReport = match action.as_str() {
-        "status" | "start" | "stop" | "autostart-on" | "autostart-off" => {let root=paths.data.to_str().ok_or("path_encoding_unsupported")?;run_cli(&["--data-dir",root,"service",&action])?},
+        "status" => ServiceManager::new(paths.clone()).status().map_err(|e| e.0.to_owned())?,
+        "start" | "stop" | "autostart-on" | "autostart-off" => {let root=paths.data.to_str().ok_or("path_encoding_unsupported")?;run_cli(&["--data-dir",root,"service",&action])?},
         "install" => {
             let root = paths.data.to_str().ok_or("path_encoding_unsupported")?;
             run_cli(&["--data-dir", root, "service", "install"])?

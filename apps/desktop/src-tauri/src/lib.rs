@@ -11,12 +11,29 @@ pub fn run(instance: agentnotify_platform::gui_instance::GuiInstance) -> tauri::
             desktop_shell::setup(app);
             startup::stage(startup::Stage::Interface);
             // 原生线程不依赖WebView定时器，窗口收进托盘后仍持续检查。
-            std::thread::spawn(|| {
+            let recovery_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                use tauri::Emitter;
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 let mut initialized = false;
+                let mut previous = None;
+                let mut short_retries = 0;
                 loop {
-                    initialized = commands::recover_background(!initialized);
-                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let current = commands::recover_background(!initialized);
+                    initialized |= current.is_some();
+                    if current != previous {
+                        let _ = recovery_handle.emit("agentnotify-background-changed", ());
+                        previous = current;
+                    }
+                    // 仅短暂启动竞争时快速重试；通常仍每分钟检查后台，页面每五分钟刷新。
+                    let delay = if current.is_none() && short_retries < 3 {
+                        short_retries += 1;
+                        5
+                    } else {
+                        if current.is_some() { short_retries = 0; }
+                        60
+                    };
+                    std::thread::sleep(std::time::Duration::from_secs(delay));
                 }
             });
             let handle = app.handle().clone();

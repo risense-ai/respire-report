@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, provide, ref, shallowRef, watch } from 'vue'
 import { navigationGuardKey, type PageDraft } from './composables/useUnsavedChanges'
 import type { Component } from 'vue'
-import type { HealthReport } from './generated/contracts'
 import { bridge, errorText, STATUS_REFRESH_INTERVAL_MS } from './services/bridge'
+import { backgroundStatusKey, createBackgroundStatus } from './composables/useBackgroundStatus'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import Overview from './views/Overview.vue'
 import Guide from './views/Guide.vue'
@@ -125,8 +125,9 @@ provide(navigationGuardKey, {
   request: requestAction,
 })
 
-const health = ref<HealthReport | null>(null)
-const healthError = ref(false)
+const background = createBackgroundStatus(bridge, errorText)
+provide(backgroundStatusKey, background)
+const { health, healthError, refresh: refreshHealth, refreshAfterChange } = background
 const desktopInfo = ref<Awaited<ReturnType<typeof bridge.desktopInfo>> | null>(null)
 const runtimeMessage = ref('')
 const trayNotice = ref('')
@@ -140,7 +141,8 @@ async function subscribeToTray() {
   const registrations = await Promise.allSettled([
     listen('agentnotify-close-requested', () => requestAction(() => bridge.confirmClose())),
     listen('agentnotify-quit-requested', () => requestAction(() => bridge.confirmQuit())),
-    listen('agentnotify-config-changed', () => { trayNotice.value = '托盘已更新通知规则。当前未保存修改已保留；重新载入会丢弃它们，请先决定是否保留。'; void refreshHealth() }),
+    listen('agentnotify-config-changed', () => { trayNotice.value = '托盘已更新通知规则。当前未保存修改已保留；重新载入会丢弃它们，请先决定是否保留。'; void refreshAfterChange() }),
+    listen('agentnotify-background-changed', () => { void refreshAfterChange() }),
     listen<{ code: string }>('agentnotify-runtime-error', event => { runtimeMessage.value = errorText(event.payload.code) }),
   ])
   for (const registration of registrations) {
@@ -152,14 +154,6 @@ async function subscribeToTray() {
   }
 }
 let timer: ReturnType<typeof setInterval> | undefined
-let healthRefreshing = false
-async function refreshHealth() {
-  if (healthRefreshing) return
-  healthRefreshing = true
-  try { health.value = await bridge.health(); healthError.value = false }
-  catch { healthError.value = true }
-  finally { healthRefreshing = false }
-}
 onMounted(() => { void refreshHealth(); void loadDesktopInfo(); void subscribeToTray(); timer = setInterval(refreshHealth, STATUS_REFRESH_INTERVAL_MS) })
 onUnmounted(() => { disposed = true; if (timer) clearInterval(timer); for (const unlisten of unlisteners) unlisten() })
 </script>
@@ -184,16 +178,16 @@ onUnmounted(() => { disposed = true; if (timer) clearInterval(timer); for (const
     <div class="workspace">
       <header class="topbar">
         <div><span class="eyebrow">设置 / {{ pages.find(p => p.id === active)?.title }}</span><h1>{{ pages.find(p => p.id === active)?.title }}</h1></div>
-        <div class="backend-state" :class="health?.daemon === 'running' ? 'is-running' : 'is-attention'" role="status">
+        <div class="backend-state" :class="health?.daemon === 'running' && !healthError ? 'is-running' : 'is-attention'" role="status">
           <span class="state-dot" aria-hidden="true"></span>
-          {{ !health || healthError || health?.daemon === 'unknown' || health?.daemon === 'unavailable' ? '后台状态未确认' : health?.daemon === 'running' ? '后台运行中' : '后台未运行' }}
+          {{ !health && !healthError ? '正在读取后台状态…' : !health || healthError || health?.daemon === 'unknown' || health?.daemon === 'unavailable' ? '后台状态未确认' : health?.daemon === 'running' ? '后台运行中' : '后台未运行' }}
         </div>
       </header>
       <main id="settings-content">
         <div v-if="navigationBlocked" class="callout" role="status">
           当前操作尚未完成，请稍候再离开。 <button class="text-button" @click="navigationBlocked = false">收起</button>
         </div>
-        <div v-if="runtimeMessage" class="callout error" role="alert">{{ runtimeMessage }} <button class="text-button" @click="runtimeMessage = ''">收起</button></div><div v-if="trayNotice" class="callout" role="status">{{ trayNotice }} <button class="text-button" @click="trayNotice = ''">知道了</button></div><component :is="pages.find(p => p.id === active)?.component" :key="active" @changed="refreshHealth" @navigate="navigate" @start-tour="showTourStep(0)" @first-use="offerFirstUseTour" />
+        <div v-if="runtimeMessage" class="callout error" role="alert">{{ runtimeMessage }} <button class="text-button" @click="runtimeMessage = ''">收起</button></div><div v-if="trayNotice" class="callout" role="status">{{ trayNotice }} <button class="text-button" @click="trayNotice = ''">知道了</button></div><component :is="pages.find(p => p.id === active)?.component" :key="active" @changed="refreshAfterChange" @navigate="navigate" @start-tour="showTourStep(0)" @first-use="offerFirstUseTour" />
       </main>
       <SetupTour v-if="currentTour" :title="currentTour.title" :description="currentTour.description" :targets="currentTour.targets" :step="tourStepNumber" :total="tourSteps.length" @previous="advanceTour(-1)" @next="advanceTour(1)" @close="closeTour" />
       <footer class="footer"><span class="app-version">AgentNotify {{ desktopInfo ? `v${desktopInfo.version} · ${desktopInfo.build_id}` : '· 版本未读取' }}</span><details v-if="desktopInfo" class="runtime-details"><summary>运行信息</summary><div class="runtime-popover"><p><strong>程序位置</strong><span class="mono">{{ desktopInfo.executable }}</span></p><p><strong>数据位置</strong><span class="mono">{{ desktopInfo.data_dir }}</span></p></div></details></footer>

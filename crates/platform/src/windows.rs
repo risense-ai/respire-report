@@ -67,6 +67,23 @@ pub fn current_sid() -> Result<String> {
         sid_text((*(bytes.as_ptr().cast::<TOKEN_USER>())).User.Sid)
     }
 }
+/// 登录会话时间戳与会话ID：同一次登录锁屏/解锁不变，重新登录（含重启）后变化。
+pub(crate) fn logon_stamp() -> Result<String> {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    unsafe {
+        let mut raw = null_mut();
+        let mut len = 0;
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfo, &mut raw, &mut len) == 0 {
+            return Err(PlatformError("logon_session_unavailable"));
+        }
+        let result = if !raw.is_null() && len as usize >= size_of::<WTSINFOW>() {
+            let info = &*raw.cast::<WTSINFOW>();
+            if info.LogonTime > 0 { Ok(format!("{}:{}", info.SessionId, info.LogonTime)) } else { Err(PlatformError("logon_session_unavailable")) }
+        } else { Err(PlatformError("logon_session_unavailable")) };
+        WTSFreeMemory(raw.cast());
+        result
+    }
+}
 unsafe fn sid_text(sid: PSID) -> Result<String> {
     unsafe {
         if IsValidSid(sid) == 0 {

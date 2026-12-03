@@ -364,6 +364,8 @@ fn finish_inner(paths: PlatformPaths, id: Uuid) -> Result<()> {
             "integrations/instances.json".into(),
             "gui.ready.json".into(),
             "hook-diagnostic.json".into(),
+            "daemon-failure.json".into(),
+            "manual-stop-session".into(),
         ];
         for b in &bindings {
             for suffix in [".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal"] {
